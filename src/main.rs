@@ -367,7 +367,7 @@ mod impls {
     use crate::{
         build_flags, process::Process as ProcStruct, processor::ProcManager, Sv39, APPS, PROCESSOR,
     };
-    use alloc::alloc::alloc_zeroed;
+    use alloc::alloc::{alloc_zeroed, dealloc};
     use core::{alloc::Layout, ptr::NonNull};
     use tg_console::log;
     use tg_kernel_vm::{
@@ -451,11 +451,28 @@ mod impls {
         }
 
         fn deallocate(&mut self, _pte: Pte<Sv39>, _len: usize) -> usize {
-            todo!()
+            if !self.check_owned(_pte) {
+                return 0;
+            }
+            unsafe {
+                dealloc(
+                    self.p_to_v::<u8>(_pte.ppn()).as_ptr(),
+                    Layout::from_size_align_unchecked(
+                        _len << Sv39::PAGE_BITS,
+                        1 << Sv39::PAGE_BITS,
+                    ),
+                );
+            }
+            _len
         }
 
         fn drop_root(&mut self) {
-            todo!()
+            unsafe {
+                dealloc(
+                    self.0.as_ptr().cast(),
+                    Layout::from_size_align_unchecked(1 << Sv39::PAGE_BITS, 1 << Sv39::PAGE_BITS),
+                );
+            }
         }
     }
 
@@ -644,13 +661,33 @@ mod impls {
         /// 无需复制父进程地址空间。
         ///
         /// TODO: 实现 spawn 系统调用（练习题）
-        fn spawn(&self, _caller: Caller, _path: usize, _count: usize) -> isize {
-            let current = PROCESSOR.get_mut().current().unwrap();
-            tg_console::log::info!(
-                "spawn: parent pid = {}, not implemented",
-                current.pid.get_usize()
-            );
-            -1
+        fn spawn(&self, _caller: Caller, path: usize, count: usize) -> isize {
+            const READABLE: VmFlags<Sv39> = build_flags("RV");
+            let processor: *mut PManager<ProcStruct, ProcManager> = PROCESSOR.get_mut() as *mut _;
+            let (parent_pid, target) = {
+                let current = unsafe { (*processor).current().unwrap() };
+                let parent_pid = current.pid;
+                let target = current
+                    .address_space
+                    .translate::<u8>(VAddr::new(path), READABLE)
+                    .map(|ptr| unsafe {
+                        core::str::from_utf8_unchecked(core::slice::from_raw_parts(ptr.as_ptr(), count))
+                    })
+                    .and_then(|name| APPS.get(name))
+                    .and_then(|input| ElfFile::new(input).ok());
+                (parent_pid, target)
+            };
+            if let Some(elf) = target {
+                if let Some(proc) = ProcStruct::from_elf(elf) {
+                    let pid = proc.pid;
+                    unsafe { (*processor).add(pid, proc, parent_pid) };
+                    pid.get_usize() as isize
+                } else {
+                    -1
+                }
+            } else {
+                -1
+            }
         }
 
         /// sbrk 系统调用：调整进程堆空间大小
@@ -681,12 +718,7 @@ mod impls {
         /// TODO: 实现 set_priority 系统调用（练习题：stride 调度算法）
         fn set_priority(&self, _caller: Caller, prio: isize) -> isize {
             let current = PROCESSOR.get_mut().current().unwrap();
-            tg_console::log::info!(
-                "set_priority: pid = {}, prio = {}, not implemented",
-                current.pid.get_usize(),
-                prio
-            );
-            -1
+            current.set_priority(prio)
         }
     }
 
@@ -739,18 +771,79 @@ mod impls {
             _fd: i32,
             _offset: usize,
         ) -> isize {
-            tg_console::log::info!(
-                "mmap: addr = {addr:#x}, len = {len}, prot = {prot}, not implemented"
-            );
-            -1
+            let page_size = 1 << Sv39::PAGE_BITS;
+            let page_mask = page_size - 1;
+            if addr & page_mask != 0 {
+                return -1;
+            }
+            if prot & !0x7 != 0 || prot & 0x7 == 0 {
+                return -1;
+            }
+
+            let Some(end_addr) = addr.checked_add(len) else {
+                return -1;
+            };
+            let range = VAddr::<Sv39>::new(addr).floor()..VAddr::<Sv39>::new(end_addr).ceil();
+            let current = PROCESSOR.get_mut().current().unwrap();
+
+            if current
+                .address_space
+                .areas
+                .iter()
+                .any(|area| area.start < range.end && range.start < area.end)
+            {
+                return -1;
+            }
+            if range.start == range.end {
+                return 0;
+            }
+
+            let flags = match prot {
+                1 => build_flags("U_RV"),
+                2 => build_flags("U_W_V"),
+                3 => build_flags("U_WRV"),
+                4 => build_flags("U_X_V"),
+                5 => build_flags("U_XRV"),
+                6 => build_flags("U_XW_V"),
+                7 => build_flags("U_XWRV"),
+                _ => return -1,
+            };
+            current.address_space.map(range, &[], 0, flags);
+            0
         }
 
         /// munmap 系统调用：取消内存映射
         ///
         /// TODO: 实现 munmap 系统调用（练习题）
         fn munmap(&self, _caller: Caller, addr: usize, len: usize) -> isize {
-            tg_console::log::info!("munmap: addr = {addr:#x}, len = {len}, not implemented");
-            -1
+            let page_size = 1 << Sv39::PAGE_BITS;
+            let page_mask = page_size - 1;
+            if addr & page_mask != 0 {
+                return -1;
+            }
+            let Some(end_addr) = addr.checked_add(len) else {
+                return -1;
+            };
+            let range = VAddr::<Sv39>::new(addr).floor()..VAddr::<Sv39>::new(end_addr).ceil();
+            if range.start == range.end {
+                return 0;
+            }
+
+            let current = PROCESSOR.get_mut().current().unwrap();
+            for val in range.start.val()..range.end.val() {
+                let vpn = VPN::new(val);
+                if !current
+                    .address_space
+                    .areas
+                    .iter()
+                    .any(|area| area.start <= vpn && vpn < area.end)
+                {
+                    return -1;
+                }
+            }
+
+            current.address_space.unmap(range);
+            0
         }
     }
 }
